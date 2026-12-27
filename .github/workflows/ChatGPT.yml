@@ -1,0 +1,296 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/build.yml"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil preloader LeviLauncher
+        run: |
+          git init -q pl && cd pl
+          git fetch -q --depth 1 https://github.com/LiteLDev/preloader-android cc08b40a31471d3e2dedb267f5f17b28da2b0604
+          git checkout -q FETCH_HEAD
+
+      - name: Tulis source
+        run: |
+          mkdir mod
+          cat > mod/main.cpp <<'EOF'
+          #include <atomic>
+          #include <chrono>
+          #include <cstdint>
+          #include <thread>
+          #include <string>
+          #include <string_view>
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/memory/Hook.hpp>
+          #include <pl/memory/Vtable.hpp>
+
+          namespace {
+
+          constexpr const char *kMain = "absword.main";
+          constexpr const char *kOpen = "absword.open";
+          constexpr const char *kMode = "absword.mode";
+
+          struct Feature { const char *id; const char *name; };
+          constexpr Feature kFeatures[] = {
+              {"absword.block_command", "1. Block Command"},
+              {"absword.delete_render", "2. Delete Entity Render"},
+              {"absword.remove_script", "3. Remove Script Addon Lain"},
+              {"absword.delete_entity", "4. Delete Semua Entity"},
+              {"absword.time_stop", "5. Time Stop"},
+          };
+
+          // Nomor slot dicocokkan: SurvivalMode 21 slot, Actor 137 slot.
+          constexpr size_t kSlotRemove = 12;
+          constexpr size_t kSlotUseItem = 12;
+          constexpr size_t kSlotAttack = 16;
+
+          std::atomic<bool> g_mode{false};
+          std::atomic<int> g_modeIndex{0};
+          std::atomic<unsigned> g_toastId{0};
+          uintptr_t g_playerRemove = 0;
+
+          using GameFn = uintptr_t (*)(void *, void *, uintptr_t, uintptr_t);
+          GameFn g_useItem = nullptr;
+          GameFn g_attack = nullptr;
+
+          // Placeholder mode: cuma menampilkan teks. Isi efek mode di sini.
+          void runMode() {
+            const unsigned id = ++g_toastId;
+            const pl::modmenu::DrawCommand text{
+                .type = pl::modmenu::DrawCommandType::Text,
+                .x = 80.0f, .y = 80.0f, .color = 0xFF4AE0A0U, .size = 32.0f,
+                .text = "Mode " + std::to_string(g_modeIndex.load() + 1) + " dijalankan"};
+            pl::modmenu::submitDrawCommands(kMode, {&text, 1});
+            std::thread([id] {
+              std::this_thread::sleep_for(std::chrono::seconds(2));
+              if (id == g_toastId.load()) pl::modmenu::submitDrawCommands(kMode, {});
+            }).detach();
+          }
+
+          uintptr_t useItemHook(void *self, void *item, uintptr_t a, uintptr_t b) {
+            if (g_mode) runMode();
+            return g_useItem(self, item, a, b);
+          }
+
+          uintptr_t attackHook(void *self, void *target, uintptr_t a, uintptr_t b) {
+            const uintptr_t result = g_attack(self, target, a, b);
+            if (g_mode && target) {
+              void **vtable = *reinterpret_cast<void ***>(target);
+              const auto remove = reinterpret_cast<uintptr_t>(vtable[kSlotRemove]);
+              // Player tidak ikut dihapus.
+              if (remove != g_playerRemove)
+                reinterpret_cast<void (*)(void *)>(remove)(target);
+            }
+            return result;
+          }
+
+          constexpr size_t kSlotNormalTick = 25;    // Mob
+          constexpr size_t kSlotInvisible = 32;     // Actor::isInvisible
+          constexpr size_t kSlotPermission = 10;    // CommandOrigin::getPermissionsLevel
+
+          std::atomic<bool> g_blockCommand{false};
+          std::atomic<bool> g_hideEntity{false};
+          std::atomic<bool> g_deleteAddon{false};
+          std::atomic<bool> g_timeStop{false};
+
+          bool isPlayer(void *actor) {
+            void **vtable = *reinterpret_cast<void ***>(actor);
+            return reinterpret_cast<uintptr_t>(vtable[kSlotRemove]) == g_playerRemove;
+          }
+
+          using TickFn = void (*)(void *);
+          TickFn g_mobTick = nullptr;
+          void mobTickHook(void *self) {
+            if (!isPlayer(self)) {
+              if (g_deleteAddon) {
+                void **vtable = *reinterpret_cast<void ***>(self);
+                reinterpret_cast<TickFn>(vtable[kSlotRemove])(self);
+                return;
+              }
+              if (g_timeStop) return;
+            }
+            g_mobTick(self);
+          }
+
+          using InvisibleFn = bool (*)(void *);
+          InvisibleFn g_invisible = nullptr;
+          bool invisibleHook(void *self) {
+            if (g_hideEntity && !isPlayer(self)) return true;
+            return g_invisible(self);
+          }
+
+          // Satu detour untuk tiap jenis asal command (player, block, actor, server).
+          using PermissionFn = uintptr_t (*)(void *);
+          PermissionFn g_permission[4] = {};
+          template <int N>
+          uintptr_t permissionHook(void *self) {
+            return g_blockCommand ? 0 : g_permission[N](self);
+          }
+
+          template <typename T>
+          bool hookSlot(const char *name, size_t slot, T detour, T *original) {
+            const auto target =
+                pl::memory::resolveVtableFunction(name, slot, "libminecraftpe.so");
+            return target && pl::memory::hook(reinterpret_cast<void *>(target),
+                                              reinterpret_cast<void *>(detour),
+                                              reinterpret_cast<void **>(original)) == 0;
+          }
+
+          // Time stop: tick dunia di server dilewati (entity, block, redstone, waktu, cuaca).
+          TickFn g_levelTick = nullptr;
+          void levelTickHook(void *self) {
+            if (g_timeStop) return;
+            g_levelTick(self);
+          }
+
+          void installFeatureHooks() {
+            if (!g_playerRemove) return;
+            hookSlot<TickFn>("11ServerLevel", 120, levelTickHook, &g_levelTick);
+            hookSlot<TickFn>("3Mob", kSlotNormalTick, mobTickHook, &g_mobTick);
+            hookSlot<InvisibleFn>("5Actor", kSlotInvisible, invisibleHook, &g_invisible);
+            hookSlot<PermissionFn>("19PlayerCommandOrigin", kSlotPermission,
+                                   permissionHook<0>, &g_permission[0]);
+            hookSlot<PermissionFn>("18BlockCommandOrigin", kSlotPermission,
+                                   permissionHook<1>, &g_permission[1]);
+            hookSlot<PermissionFn>("18ActorCommandOrigin", kSlotPermission,
+                                   permissionHook<2>, &g_permission[2]);
+            hookSlot<PermissionFn>("19ServerCommandOrigin", kSlotPermission,
+                                   permissionHook<3>, &g_permission[3]);
+          }
+
+          void onFeature(std::string_view id, bool on) {
+            if (id == "absword.block_command") g_blockCommand = on;
+            else if (id == "absword.delete_render") g_hideEntity = on;
+            else if (id == "absword.delete_entity") g_deleteAddon = on;
+            else if (id == "absword.time_stop") g_timeStop = on;
+          }
+
+          bool installHooks() {
+            g_playerRemove = pl::memory::resolveVtableFunction(
+                "12ServerPlayer", kSlotRemove, "libminecraftpe.so");
+            const auto useItem = pl::memory::resolveVtableFunction(
+                "12SurvivalMode", kSlotUseItem, "libminecraftpe.so");
+            const auto attack = pl::memory::resolveVtableFunction(
+                "12SurvivalMode", kSlotAttack, "libminecraftpe.so");
+            if (!g_playerRemove || !useItem || !attack) return false;
+            return pl::memory::hook(reinterpret_cast<void *>(useItem),
+                                    reinterpret_cast<void *>(useItemHook),
+                                    reinterpret_cast<void **>(&g_useItem)) == 0 &&
+                   pl::memory::hook(reinterpret_cast<void *>(attack),
+                                    reinterpret_cast<void *>(attackHook),
+                                    reinterpret_cast<void **>(&g_attack)) == 0;
+          }
+
+          class SwordMod {
+          public:
+            bool load(pl::mod::ModContext &) { return true; }
+
+            bool enable(pl::mod::ModContext &) {
+              bool ok = pl::modmenu::ModuleBuilder(kMain, "Absolute Sword")
+                  .description("Menampilkan tombol AS yang bisa digeser")
+                  .defaultEnabled(true)
+                  .registerModule();
+
+              for (const auto &f : kFeatures) {
+                ok = pl::modmenu::ModuleBuilder(f.id, f.name)
+                    .description(std::string_view(f.id) == "absword.remove_script"
+                                     ? "BELUM AKTIF" : "Nyalakan untuk mengaktifkan")
+                    .onToggle(onFeature)
+                    .hideInHudEditor()
+                    .registerModule() && ok;
+              }
+
+              ok = pl::modmenu::ModuleBuilder(kMode, "Mode Addon")
+                  .description("Use item: jalankan mode. Attack: hapus target")
+                  .hideInHudEditor()
+                  .config("mode", "Pilih Mode", pl::modmenu::ConfigType::Radio,
+                          "0", "Mode 1,Mode 2,Mode 3")
+                            .onToggle([](std::string_view, bool on) { g_mode = on; })
+                            .onConfigChanged([](std::string_view, std::string_view key,
+                                                std::string_view value) {
+                              if (key == "mode" && !value.empty() && value[0] >= '0' && value[0] <= '2')
+                                g_modeIndex = value[0] - '0';
+                            })
+                  .registerModule() && ok;
+
+              ok = pl::modmenu::ButtonBuilder(kOpen, "Buka Menu Absolute Sword")
+                  .moduleId(kMain)
+                  .label("AS")
+                  .behavior(pl::modmenu::ButtonBehavior::Click)
+                  .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
+                  .onEvent([](std::string_view, pl::modmenu::ButtonEvent event, float) {
+                    if (event == pl::modmenu::ButtonEvent::Click)
+                      pl::modmenu::requestOpenMenu();
+                  })
+                  .registerButton() && ok;
+              static const bool hooked = installHooks();
+              static const bool features = (installFeatureHooks(), true);
+              (void)features;
+              return ok && hooked;
+            }
+
+            bool disable(pl::mod::ModContext &) {
+              g_mode = false;
+              g_blockCommand = false;
+              g_hideEntity = false;
+              g_deleteAddon = false;
+              g_timeStop = false;
+              pl::modmenu::unregisterButton(kOpen);
+              for (const auto &f : kFeatures) pl::modmenu::unregisterModule(f.id);
+              pl::modmenu::unregisterModule(kMode);
+              pl::modmenu::unregisterModule(kMain);
+              return true;
+            }
+
+            bool unload(pl::mod::ModContext &) { return true; }
+          };
+
+          SwordMod g_mod;
+
+          } // namespace
+
+          PL_REGISTER_MOD(SwordMod, g_mod)
+          EOF
+          cat > mod/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(absword LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../pl preloader)
+          add_library(absword SHARED main.cpp)
+          target_link_libraries(absword PRIVATE preloader fmt::fmt log)
+          EOF
+          cat > mod/manifest.json <<'EOF'
+          {
+            "type": "preload-native",
+            "name": "Absolute Sword",
+            "author": "doli of anpis",
+            "version": "0.5.0",
+            "entry": "libabsword.so",
+            "minecraft_versions": []
+          }
+          EOF
+
+      - name: Compile
+        run: |
+          echo y | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" > /dev/null
+          cmake -S mod -B out -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/28.2.13676358/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared
+          cmake --build out --target absword -j4
+
+      - name: Bungkus levipack
+        run: |
+          mkdir pack
+          cp out/libabsword.so mod/manifest.json pack/
+          cd pack && zip -r ../AbsoluteSword.levipack .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AbsoluteSword
+          path: AbsoluteSword.levipack
